@@ -18,7 +18,7 @@ modules:
 | `github/` | `repo` |
 | `gitlab/` | `repo` |
 | `kubernetes/` | `tracked-secret` |
-| `oci/` | `bastion`, `container-repo`, `iam-compartment`, `iam-user`, `kms-policies`, `object-storage-bucket`, `object-storage-lifecycle-policies`, `oke-cluster`, `oke-node-pool`, `oke-vcn`, `oke-security-lists`, `oke-subnet`, `rotating-api-key`, `rotating-customer-secret-key`, `secret-vault` |
+| `oci/` | `bastion`, `container-repo`, `iam-compartment`, `iam-user`, `kms-policies`, `object-storage-bucket`, `object-storage-lifecycle-policies`, `oke-cluster`, `oke-node-pool`, `oke-vcn`, `oke-security-lists`, `oke-subnet`, `rotating-api-key`, `secret-vault` |
 
 Each module follows the same shape:
 
