@@ -1,15 +1,22 @@
 name: CI
 
-# Pull-request checks, ported from .gitlab-ci.yml's validate stage.
+# Pull-request checks. One file per concern (this, cd.yml, scheduled.yml), and as few jobs as stays readable:
 #
-# Only trufflehog comes from tnoff/github-workflows. The other two jobs have no
-# reusable counterpart -- this is the only terraform repo in the fleet -- so
-# they are inline, the same call made for oci-bastion-keepalive's lint and
-# dependency jobs.
+#   Detect what changed        decides which of the rest a PR needs
+#   Secrets, contracts, pins   the cheap checks, in one job
+#   Terraform fmt and validate its own job on purpose (see below)
+#   terraform-docs and Checkov the two docker checks, in one job
+#   CI result                  the one name the branch ruleset requires
+#
+# Shared logic comes from tnoff/github-workflows, SHA-pinned; Renovate's github-actions manager keeps the pins
+# current. The terraform checks have no reusable counterpart (this is the only terraform repo in the fleet), so
+# they are inline.
 
 on:
   pull_request:
 
+# One in-flight run per PR. Renovate force-pushes on rebase, and without this every rebase leaves its predecessor
+# running to completion.
 concurrency:
   group: ci-${{ github.event.pull_request.number }}
   cancel-in-progress: true
@@ -18,11 +25,99 @@ permissions:
   contents: read
 
 jobs:
-  secrets:
-    name: Scan for secrets
-    uses: tnoff/github-workflows/.github/workflows/trufflehog.yml@b56606873ed2a7885779f3106a6beaeda4a30e28  # trufflehog-v1.0.3
 
-  # fmt + validate. Deliberately a SEPARATE JOB from docs below, and that
+  # Decides which checks a PR needs, from the files it changes.
+  #
+  #   code       anything that is not documentation. This is a deny-list on purpose: modules carry templates,
+  #              scripts and generated terraform.md files that all feed validate or the docs check, so only files
+  #              that are known to be prose let a PR skip them. Prose: docs/, oci/docs/, mkdocs.yml, catalog-info.yaml and
+  #              README / DEVELOPMENT / AGENTS / CONTRIBUTING pages anywhere (not terraform.md).
+  #   workflows  .github/
+  #
+  # The secret scan is not gated: a committed token is exactly what a docs-only PR can carry.
+  #
+  # This MUST stay a job-level `if:` on the jobs below and never become a workflow-level `paths:` filter. The branch
+  # ruleset requires the `CI result` context; `paths` stops the whole workflow, so that context never reports at
+  # all -- and a required check that never reports blocks the PR forever, where a SKIPPED job scores as success.
+  #
+  # An empty diff runs everything. A git error fails this job (set -e), which fails `CI result`: the PR is blocked
+  # rather than quietly skipped.
+  changes:
+    name: Detect what changed
+    runs-on: ubuntu-26.04
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+      workflows: ${{ steps.filter.outputs.workflows }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Filter
+        id: filter
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --quiet origin "${BASE_REF}"
+          FILES="$(git diff --name-only "origin/${BASE_REF}...HEAD")"
+          echo "changed files:"
+          printf '%s\n' "${FILES}" | sed -n 's/^/  /p'
+
+          code=false
+          workflows=false
+          if [ -z "${FILES}" ]; then
+            code=true
+            workflows=true
+          else
+            if printf '%s\n' "${FILES}" \
+                | grep -vqE '^(docs/|oci/docs/|mkdocs\.yml$|catalog-info\.yaml$)|(^|/)(README|DEVELOPMENT|AGENTS|CONTRIBUTING)\.md$'; then
+              code=true
+            fi
+            if printf '%s\n' "${FILES}" | grep -qE '^\.github/'; then
+              workflows=true
+            fi
+          fi
+          echo "code: ${code}"
+          echo "workflows: ${workflows}"
+          {
+            echo "code=${code}"
+            echo "workflows=${workflows}"
+          } >> "$GITHUB_OUTPUT"
+
+  # The cheap checks in one job (composite actions, one runner and one checkout):
+  #
+  #   secrets    always.
+  #   contracts  when a workflow changed. Catches a `uses:` whose inputs or secrets no longer match the pinned
+  #              callee. That mismatch fails the calling workflow at STARTUP -- no job is created, no check
+  #              reports, and no `workflow_run` event fires -- so neither this list nor notify-failure.yml can see
+  #              it. It is how one upstream secret rename left `Release` dead in nine repos for five days in
+  #              September 2026.
+  #   pins       when code changed. Asserts every terraform-docs pin in the repo agrees, and that the checksums in
+  #              ci/renovate-terraform-docs.sh belong to the pinned version. It reads the pin out of this file.
+  checks:
+    name: Secrets, contracts and pins
+    needs: changes
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Scan for secrets
+        uses: tnoff/github-workflows/actions/trufflehog@be837b32597f9024bac434524b8e1c2dd7264fb8  # action-trufflehog-v1.0.0
+
+      - name: Check workflow contracts
+        if: needs.changes.outputs.workflows == 'true'
+        uses: tnoff/github-workflows/actions/check-workflow-contracts@be837b32597f9024bac434524b8e1c2dd7264fb8  # action-check-workflow-contracts-v1.0.0
+
+      - name: Check terraform-docs pins agree
+        if: needs.changes.outputs.code == 'true'
+        run: ./ci/check-terraform-docs-pins.sh
+
+  # fmt + validate. Deliberately a SEPARATE JOB from the docs check below, and that
   # separation is load-bearing rather than tidiness: `terraform init` writes a
   # .terraform.lock.hcl, and once a lock file exists terraform-docs renders the
   # RESOLVED provider version (6.13.0) instead of the constraint (~> 6.0) that
@@ -30,6 +125,8 @@ jobs:
   # exactly like real drift. Observed locally while preparing this port.
   validate:
     name: Terraform fmt and validate
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-26.04
     permissions:
       contents: read
@@ -86,74 +183,47 @@ jobs:
           done < <(find . -name '*.tf' -not -path '*/.terraform/*' -printf '%h\n' | sort -u)
           exit "${failed}"
 
-  # terraform-docs --output-check, one leg per provider directory. Run through
-  # docker rather than a marketplace action so the image pin stays identical to
-  # the one the GitLab job used.
+  # terraform-docs --output-check for every provider directory, then Checkov, in one job. Both run through docker
+  # rather than a marketplace action so the pins stay exact and reproducible. They share a job because neither writes
+  # a lock file (the reason `validate` above is separate), and a failing docs check must not hide Checkov's result
+  # nor the reverse, so each runs to completion and the job fails at the end if either did.
   #
-  # NOTE: gitlab/ is new to this matrix. The GitLab job listed only cloudflare,
-  # discord, github, kubernetes and oci -- but .pre-commit-config.yaml has
-  # always covered gitlab/ too, so CI was the odd one out and gitlab/repo's
-  # terraform.md was never checked by anything but a local hook run. It passes
-  # today; verified before adding it.
-  docs:
-    name: terraform-docs (${{ matrix.provider }})
+  # NOTE: gitlab/ is in the docs list although the GitLab job never checked it: .pre-commit-config.yaml has always
+  # covered gitlab/, so CI was the odd one out. A new provider directory needs a name here, a hook in
+  # .pre-commit-config.yaml and a row in the README.
+  scan:
+    name: terraform-docs and Checkov
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-26.04
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        provider: [cloudflare, discord, github, gitlab, kubernetes, oci]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Check generated docs are current
-        env:
-          PROVIDER_DIR: ${{ matrix.provider }}
         run: |
-          set -euo pipefail
-          docker run --rm --entrypoint "" \
-            -v "${PWD}:/workspace" -w /workspace \
-            quay.io/terraform-docs/terraform-docs:0.20.0 \
-            terraform-docs --output-check "${PROVIDER_DIR}/"
+          set -uo pipefail
+          failed=0
+          for provider in cloudflare discord github gitlab kubernetes oci; do
+            echo "::group::terraform-docs ${provider}"
+            if docker run --rm --entrypoint "" \
+                -v "${PWD}:/workspace" -w /workspace \
+                quay.io/terraform-docs/terraform-docs:0.20.0 \
+                terraform-docs --output-check "${provider}/"; then
+              echo "ok"
+            else
+              echo "::error file=${provider}::terraform.md is out of date; run terraform-docs"
+              failed=1
+            fi
+            echo "::endgroup::"
+          done
+          exit "${failed}"
 
-  # Asserts every terraform-docs pin in the repo agrees, and that the checksums
-  # in ci/renovate-terraform-docs.sh belong to the pinned version. Its own job
-  # rather than a step on `validate` because it is unrelated to terraform, and
-  # rather than a step on `docs` because that is a 6-way matrix and this needs
-  # to run once.
-  pins:
-    name: terraform-docs pins agree
-    runs-on: ubuntu-26.04
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-
-      - name: Check terraform-docs pins
-        run: ./ci/check-terraform-docs-pins.sh
-
-  # Checkov's Terraform-resource security rules, run over the whole repo (not
-  # a diff), through docker for the same reason `docs` above uses it: an exact,
-  # reproducible version pin instead of a marketplace action's floating tag.
-  #
-  # Every finding from the original proof-of-concept scan is now either fixed
-  # or --skip-check'd with a documented reason (see below): node pool boot-
-  # volume in-transit encryption (#73) and node SSH scoped to the bastion
-  # (#74) are both fixed; everything else is a skip. Promoted into `result`'s
-  # `needs` below -- nothing is unaccounted for, so a full-repo scan no longer
-  # risks blocking a PR on pre-existing debt unrelated to its own diff.
-  checkov:
-    name: Checkov (Terraform security scan)
-    runs-on: ubuntu-26.04
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-
+      # Checkov's Terraform-resource security rules, run over the whole repo (not a diff). Every finding is either
+      # fixed or --skip-check'd with a documented reason below: node pool boot-volume in-transit encryption (#73)
+      # and node SSH scoped to the bastion (#74) are both fixed; everything else is a skip. Nothing is
+      # unaccounted for, so a full-repo scan does not risk blocking a PR on pre-existing debt.
+      #
       # Skips below are each a documented reason, not disagreement with the
       # underlying goal:
       #
@@ -221,57 +291,34 @@ jobs:
       #   consuming stack -- so this was never externally reachable, and
       #   nothing routes to it via raw TCP the way the node rule did.
       - name: Run checkov
+        if: ${{ !cancelled() }}
         run: |
           docker run --rm -v "${PWD}:/src" bridgecrew/checkov:3.3.20 \
             -d /src --compact --quiet \
             --skip-check CKV_GIT_1,CKV_GIT_4,CKV_GLB_1,CKV_GLB_3,CKV_GLB_4,CKV_OCI_7,CKV_OCI_8,CKV2_OCI_6,CKV_OCI_17,CKV_OCI_16,CKV2_OCI_3,CKV_OCI_19
 
-  # Catches a `uses:` whose inputs or secrets no longer match the pinned callee.
-  # That mismatch fails the calling workflow at STARTUP -- no job is created, no
-  # check reports, and no `workflow_run` event fires -- so neither this checks
-  # list nor notify-failure.yml can see it. It is how one upstream secret rename
-  # left `Release` dead in nine repos for five days in September 2026.
-  contracts:
-    name: Workflow contracts
-    uses: tnoff/github-workflows/.github/workflows/check-workflow-contracts.yml@adea087c43d56fd13d5b1abf2d5f2ba3e695784d  # check-workflow-contracts-v1.0.0
-
   result:
     name: CI result
-    # The stable name for the branch ruleset to require.
-    #
-    # The docs matrix is a literal list of provider directories, so requiring
-    # `terraform-docs (gitlab)` by name couples the ruleset to that list: a
-    # required check that never reports blocks merging indefinitely, so
-    # removing a provider directory would brick main until terraform caught
-    # up. Retiring `gitlab/` is a live prospect as the GitHub migration
-    # finishes, which makes that a real failure mode rather than a
-    # theoretical one.
-    #
-    # This job always runs and its name never changes, so the ruleset can
-    # require it and the matrix stays free to change.
+    # The stable name for the branch ruleset to require. It always runs and its name never changes, so the ruleset
+    # can require it while the jobs above are free to change or be skipped. A skipped job passes; only
+    # failure/cancelled fails.
     if: always()
-    needs: [secrets, validate, docs, pins, contracts, checkov]
+    needs: [changes, checks, validate, scan]
     runs-on: ubuntu-26.04
-    permissions:
-      contents: read
     steps:
       - name: Summarise
         run: |
-          echo "secrets:   ${{ needs.secrets.result }}"
-          echo "validate:  ${{ needs.validate.result }}"
-          echo "docs:      ${{ needs.docs.result }}"
-          echo "pins:      ${{ needs.pins.result }}"
-          echo "contracts: ${{ needs.contracts.result }}"
-          echo "checkov:   ${{ needs.checkov.result }}"
+          echo "changes:  ${{ needs.changes.result }}"
+          echo "checks:   ${{ needs.checks.result }}"
+          echo "validate: ${{ needs.validate.result }}"
+          echo "scan:     ${{ needs.scan.result }}"
 
       - name: Fail if any job failed
         if: >-
-          needs.secrets.result == 'failure' || needs.secrets.result == 'cancelled' ||
+          needs.changes.result == 'failure' || needs.changes.result == 'cancelled' ||
+          needs.checks.result == 'failure' || needs.checks.result == 'cancelled' ||
           needs.validate.result == 'failure' || needs.validate.result == 'cancelled' ||
-          needs.docs.result == 'failure' || needs.docs.result == 'cancelled' ||
-          needs.pins.result == 'failure' || needs.pins.result == 'cancelled' ||
-          needs.contracts.result == 'failure' || needs.contracts.result == 'cancelled' ||
-          needs.checkov.result == 'failure' || needs.checkov.result == 'cancelled'
+          needs.scan.result == 'failure' || needs.scan.result == 'cancelled'
         run: |
           echo "::error::One or more CI jobs did not pass."
           exit 1

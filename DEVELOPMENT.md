@@ -137,7 +137,7 @@ regenerated. That is not hypothetical: `.pre-commit-config.yaml` sat on
 docs CI would reject.
 
 `ci/check-terraform-docs-pins.sh` enforces it, and runs in CI as the
-`terraform-docs pins agree` job. It asserts that:
+`Secrets, contracts and pins` job. It asserts that:
 
 * every pin found anywhere in the repo names the same version — image pins,
   the download script's `TERRAFORM_DOCS_VERSION`, and the release URLs;
@@ -199,7 +199,7 @@ is a manual, deliberate act.
      pass_filenames: false
    ```
 
-3. Add a leg to the `docs` matrix in
+3. Add the directory to the provider list in the `terraform-docs and Checkov` job of
    [.github/workflows/ci.yml](https://github.com/tnoff/terraform-modules/blob/main/.github/workflows/ci.yml), which lists the
    provider directories literally. `ci/renovate-terraform-docs.sh` works
    its own list out from the tree and needs no change.
@@ -224,3 +224,18 @@ cd github/repo && terraform init -backend=false && terraform validate
 `gh` older than 2.49 has no `gh attestation`; the script says so and accepts
 `PROVIDER_MIRROR_NO_ATTESTATION=1` (checksum only). Remove the script and this
 section once an upstream release has the resource.
+
+## Workflows
+
+Three files in `.github/workflows/`, plus the fleet failure notifier:
+
+* `ci.yml` runs on pull requests. `CI result` is the one context the branch ruleset requires. A PR that changes
+  only documentation (the README, DEVELOPMENT, AGENTS and CONTRIBUTING pages, `docs/`, `oci/docs/`,
+  `mkdocs.yml`, `catalog-info.yaml`) runs just the secret scan; anything else, including a regenerated `terraform.md`, also runs
+  `Terraform fmt and validate`, `terraform-docs and Checkov` and the pins check, and a change under `.github/` adds
+  the workflow contracts check. `fmt and validate` stays a job of its own because `terraform init` writes a lock
+  file, and once one exists terraform-docs renders the resolved provider version instead of the constraint.
+* `cd.yml` runs on pushes to `main`: it asks fleet-mirror to mirror the repo and publishes these docs to Backstage
+  TechDocs when the docs sources changed. There are no releases; the modules are consumed by git ref.
+* `scheduled.yml` runs weekly, and by hand from the Actions tab: Renovate and stale-branch pruning. A manual run
+  does Renovate only, unless you tick branch cleanup.
