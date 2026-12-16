@@ -80,7 +80,7 @@ if [ ! -x "${binary}" ]; then
   install -m 0755 "${work}/terraform-docs" "${binary}"
 fi
 
-# Derived, not listed. ci.yml's matrix and .pre-commit-config.yaml both hardcode
+# Derived, not listed. ci.yml's provider list and .pre-commit-config.yaml both hardcode
 # the six provider directories; a seventh would have to be added in three places
 # and this is the one that can work it out for itself.
 mapfile -t provider_dirs < <(
