@@ -119,7 +119,7 @@ variable "auto_init" {
 variable "required_approving_review_count" {
   type        = number
   default     = 0
-  description = "Approving reviews required before a PR can merge. The provider default is 0, and 0 is why require_code_owner_review below does nothing: the code-owner requirement is a sub-condition of requiring approvals, so with no approval required there is none for an owner to qualify. Measured 2026-09-02 on discord-bot#904 -- reviewDecision: null, no review required. Set to 1 to make both real, which is also what makes GitHub request review from the CODEOWNERS entry (that request is NOT being sent today). Note a solo maintainer cannot approve their own PR, so at 1 their own PRs fall to the Admin bypass_actor; a bot's PRs are unaffected, since the owner approving a bot PR is not self-approval."
+  description = "Approving reviews required before a PR can merge. The provider default is 0, and 0 is why require_code_owner_review below does nothing: the code-owner requirement is a sub-condition of requiring approvals, so with no approval required there is none for an owner to qualify. Measured 2026-09-02 on discord-bot#904 -- reviewDecision: null, no review required. Set to 1 to make both real. This is about gating only: GitHub requests review from the CODEOWNERS entry on every PR whatever the count (checked 2026-12-17 on Renovate PRs in s3-client, github-workflows and hathor, all with the owner as requested reviewer), so the count is not what notifies the owner. Note a solo maintainer cannot approve their own PR, so at 1 their own PRs fall to the Admin bypass_actor; a bot's PRs are unaffected, since the owner approving a bot PR is not self-approval."
 }
 
 variable "restrict_updates" {
