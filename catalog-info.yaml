@@ -18,7 +18,7 @@ metadata:
     backstage.io/techdocs-ref: dir:.
 spec:
   type: library
-  system: shared-libraries
+  system: fleet-management
   owner: group:default/admin
   lifecycle: production
   dependsOn:
